@@ -239,6 +239,16 @@ class Manifest:
             for integ_id in ids:
                 if integ_id == "*":
                     continue
+                # A `!id` entry excludes an integration from the profile (used to
+                # keep two mutually-exclusive integrations that share Go tool
+                # names, eg the private and community coders, from ever being
+                # built together). It must still name a known integration.
+                if integ_id.startswith("!"):
+                    if integ_id[1:] not in self.integrations:
+                        raise ManifestError(
+                            f"profile {profile!r} excludes unknown integration {integ_id[1:]!r}"
+                        )
+                    continue
                 if integ_id not in self.integrations:
                     raise ManifestError(
                         f"profile {profile!r} references unknown integration {integ_id!r}"
@@ -259,11 +269,20 @@ class Manifest:
         return profile
 
     def profile_ids(self, profile: str) -> List[str]:
-        ids = self.profiles[profile]
-        if "*" in ids:
-            return list(self.integrations.keys())
-        # Preserve manifest declaration order.
-        return [i for i in self.integrations if i in set(ids)]
+        raw = self.profiles[profile]
+        # `!id` entries exclude an integration from an otherwise `*` (or explicit)
+        # membership, so two integrations that share Go tool names (the private
+        # and community coders) can coexist in one manifest without ever being
+        # built together.
+        excludes = {i[1:] for i in raw if i.startswith("!")}
+        members = [i for i in raw if not i.startswith("!")]
+        if "*" in members:
+            ids = list(self.integrations.keys())
+        else:
+            # Preserve manifest declaration order.
+            member_set = set(members)
+            ids = [i for i in self.integrations if i in member_set]
+        return [i for i in ids if i not in excludes]
 
     def closure(self, ids: List[str]) -> List[str]:
         """Return ids plus every transitively required integration."""
