@@ -9,12 +9,20 @@ token (or forwarded SSH agent) the developer already uses.
 Credentials are discovered in this order when the host home is mounted (the dev
 compose mounts it read-only at ``/host-home`` via ``OPENCHAT_HOST_HOME``):
 
-1. ``GITHUB_TOKEN`` / ``GH_TOKEN`` environment variables.
-2. A GitHub token in the host's ``gh`` config (``~/.config/gh/hosts.yml``).
-3. A GitHub token in the host's ``.git-credentials`` store.
-4. A forwarded SSH agent (``SSH_AUTH_SOCK``) with the host's ``~/.ssh``.
+1. GitHub: ``GITHUB_TOKEN`` / ``GH_TOKEN`` environment variables, a token in the
+   host's ``gh`` config (``~/.config/gh/hosts.yml``), or a token in the host's
+   ``.git-credentials`` store.
+2. Forgejo (git.msgmate.io): ``OPEN_CHAT_FORGEJO_POST_TOKEN`` /
+   ``FORGEJO_TOKEN`` environment variables, or a ``git.msgmate.io`` entry in the
+   host's ``.git-credentials`` store.
+3. A forwarded SSH agent (``SSH_AUTH_SOCK``) with the host's ``~/.ssh``.
 
-The rewrite is injected through git's ``GIT_CONFIG_{COUNT,KEY_0,VALUE_0}``
+Both hosts may be configured at once: since ci#1207 the development
+repositories live on ``git.msgmate.io`` while GitHub stays the mirror/backup
+path, so a token for one does not imply the other and the rewrites are
+independent.
+
+The rewrites are injected through git's ``GIT_CONFIG_{COUNT,KEY_n,VALUE_n}``
 environment variables, which every ``git`` subprocess inherits. Nothing is
 written to any ``.gitconfig``, so running the manager on the host never mutates
 the developer's git configuration.
@@ -27,7 +35,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 
 def _host_home() -> Optional[Path]:
@@ -40,6 +48,15 @@ def _host_home() -> Optional[Path]:
 
 def _token_from_env() -> Optional[str]:
     for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    return None
+
+
+def _forgejo_token_from_env() -> Optional[str]:
+    """The Forgejo token the open-chat core and its sandboxes already carry."""
+    for name in ("OPEN_CHAT_FORGEJO_POST_TOKEN", "FORGEJO_TOKEN"):
         value = (os.environ.get(name) or "").strip()
         if value:
             return value
@@ -61,7 +78,7 @@ def _token_from_gh_config(home: Path) -> Optional[str]:
     return None
 
 
-def _token_from_credentials(home: Path) -> Optional[str]:
+def _token_from_credentials(home: Path, host: str = "github.com") -> Optional[str]:
     path = home / ".git-credentials"
     if not path.exists():
         return None
@@ -69,8 +86,11 @@ def _token_from_credentials(home: Path) -> Optional[str]:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    pattern = re.compile(
+        r"https://[^:/@]+:([^@]+)@" + re.escape(host) + r"/?$"
+    )
     for line in lines:
-        match = re.match(r"https://[^:/@]+:([^@]+)@github\.com/?$", line.strip())
+        match = pattern.match(line.strip())
         if match:
             return match.group(1)
     return None
@@ -90,22 +110,37 @@ def _ssh_agent_available() -> bool:
     return result.returncode == 0
 
 
-def _inject_rewrite(key: str, value: str) -> None:
-    os.environ["GIT_CONFIG_COUNT"] = "1"
-    os.environ["GIT_CONFIG_KEY_0"] = key
-    os.environ["GIT_CONFIG_VALUE_0"] = value
+def _inject_rewrites(rewrites: List[Tuple[str, str]]) -> None:
+    """Publish ``(key, value)`` rewrite pairs to every git subprocess.
+
+    git reads ``GIT_CONFIG_COUNT`` entries numbered ``0..COUNT-1``; both hosts
+    are configured independently so one token does not shadow the other.
+    """
+    os.environ["GIT_CONFIG_COUNT"] = str(len(rewrites))
+    for index, (key, value) in enumerate(rewrites):
+        os.environ[f"GIT_CONFIG_KEY_{index}"] = key
+        os.environ[f"GIT_CONFIG_VALUE_{index}"] = value
 
 
-def _configure_token(token: str, log) -> None:
-    _inject_rewrite(
+def _github_rewrite(token: str) -> Tuple[str, str]:
+    return (
         f"url.https://x-access-token:{token}@github.com/.insteadOf",
         "https://github.com/",
     )
-    log("credentials: using GitHub token for https://github.com")
+
+
+def _forgejo_rewrite(token: str) -> Tuple[str, str]:
+    # Forgejo accepts the token as the https basic-auth password (the same
+    # form the development workspaces use, cf. the forgejo-development-migration
+    # config delta); a bare ``Authorization: token`` header is API-only.
+    return (
+        f"url.https://oauth2:{token}@git.msgmate.io/.insteadOf",
+        "https://git.msgmate.io/",
+    )
 
 
 def _configure_ssh(log) -> None:
-    _inject_rewrite("url.git@github.com:.insteadOf", "https://github.com/")
+    _inject_rewrites([("url.git@github.com:.insteadOf", "https://github.com/")])
     os.environ.setdefault("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=accept-new")
     log("credentials: using forwarded SSH agent for git@github.com")
 
@@ -113,26 +148,44 @@ def _configure_ssh(log) -> None:
 def configure(log=print) -> bool:
     """Best-effort: make private git clones authenticate in this environment.
 
-    Returns ``True`` when a credential source was configured. On the host the
-    system git client already works, so this is a no-op outside the container
-    unless a token is explicitly exported.
-    """
-    token = _token_from_env()
-    if token:
-        _configure_token(token, log)
-        return True
+    GitHub and Forgejo are configured independently: the monorepo's development
+    remotes live on git.msgmate.io while GitHub is the mirror/backup path, so
+    each token only rewrites its own host.
 
+    Returns ``True`` when at least one credential source was configured. On the
+    host the system git client already works, so this is a no-op outside the
+    container unless a token is explicitly exported.
+    """
+    rewrites: List[Tuple[str, str]] = []
+    hosts: List[str] = []
+
+    github = _token_from_env()
+    forgejo = _forgejo_token_from_env()
     home = _host_home()
     if home is not None:
-        token = _token_from_gh_config(home) or _token_from_credentials(home)
-        if token:
-            _configure_token(token, log)
-            return True
-        if _ssh_agent_available():
-            _configure_ssh(log)
-            return True
+        github = github or _token_from_gh_config(home) or _token_from_credentials(home)
+        forgejo = forgejo or _token_from_credentials(home, "git.msgmate.io")
+
+    if github:
+        rewrites.append(_github_rewrite(github))
+        hosts.append("https://github.com")
+    if forgejo:
+        rewrites.append(_forgejo_rewrite(forgejo))
+        hosts.append("https://git.msgmate.io")
+
+    if rewrites:
+        _inject_rewrites(rewrites)
+        log(f"credentials: using token for {', '.join(hosts)}")
+        return True
+
+    if home is not None and _ssh_agent_available():
+        _configure_ssh(log)
+        return True
+
+    if home is not None:
         log(
-            "credentials: no GitHub token or SSH agent found; private "
-            "integrations will fail to clone (set GITHUB_TOKEN/GH_TOKEN)"
+            "credentials: no GitHub/Forgejo token or SSH agent found; private "
+            "integrations will fail to clone (set GITHUB_TOKEN/GH_TOKEN, or "
+            "OPEN_CHAT_FORGEJO_POST_TOKEN/FORGEJO_TOKEN for git.msgmate.io)"
         )
     return False
