@@ -155,6 +155,14 @@ def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
             key, value = parts[0], parts[1].strip()
             if value.rstrip("/") != want:
                 continue
+            # Only remove rewrites that redirect to an UNAUTHENTICATED target.
+            # An ``url.https://oauth2:<token>@host/`` rule is a correct
+            # credential rewrite (possibly left by an earlier step); removing it
+            # would delete the very thing we need and the clone then falls
+            # through to the unauthenticated rules (ci#1207 regression).
+            base = key[len("url."):-len(".insteadof")] if key.startswith("url.") else key
+            if base.lower().startswith("https://") and "@" in base.split("/", 3)[2]:
+                continue
             # Only drop rewrites that redirect to something other than an
             # https URL carrying a credential; ours is never global.
             subprocess.run(["git", "config", "--global", "--unset-all", key],
