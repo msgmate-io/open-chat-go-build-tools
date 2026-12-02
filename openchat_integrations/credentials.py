@@ -169,6 +169,24 @@ def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
                            capture_output=True, timeout=20)
             log(f"credentials: removed global rewrite {key} -> {value}")
 
+        # actions/checkout also installs, in the GLOBAL config,
+        #   http.https://<host>/.extraheader AUTHORIZATION: basic <checkout token>
+        # which replays that token as basic auth against Forgejo. Forgejo answers
+        # "User permission denied" (403) even when the URL rewrite is correct, so
+        # it must go before our rewrite can take effect (ci#1207).
+        for key in (f"http.{want}/.extraheader", f"http.{want}.extraheader"):
+            try:
+                got = subprocess.run(
+                    ["git", "config", "--global", "--get-all", key],
+                    capture_output=True, text=True, timeout=20,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if got.returncode == 0:
+                subprocess.run(["git", "config", "--global", "--unset-all", key],
+                               capture_output=True, timeout=20)
+                log(f"credentials: removed global extraheader for {want}")
+
 
 def _github_rewrite(token: str) -> Tuple[str, str]:
     return (
