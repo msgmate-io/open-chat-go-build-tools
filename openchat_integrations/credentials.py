@@ -35,7 +35,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 
 def _host_home() -> Optional[Path]:
@@ -115,11 +115,51 @@ def _inject_rewrites(rewrites: List[Tuple[str, str]]) -> None:
 
     git reads ``GIT_CONFIG_COUNT`` entries numbered ``0..COUNT-1``; both hosts
     are configured independently so one token does not shadow the other.
+
+    ``GIT_CONFIG_*`` entries take precedence over the global config, and for
+    ``url.<base>.insteadOf`` git uses the FIRST matching rule, so a stray global
+    rewrite for the same URL would win over ours. ``neutralize`` therefore
+    removes conflicting global rewrites for each host we authenticate, because
+    appending is not enough (ci#1207).
     """
     os.environ["GIT_CONFIG_COUNT"] = str(len(rewrites))
     for index, (key, value) in enumerate(rewrites):
         os.environ[f"GIT_CONFIG_KEY_{index}"] = key
         os.environ[f"GIT_CONFIG_VALUE_{index}"] = value
+
+
+def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
+    """Drop global ``url.<anything>.insteadOf <host>`` rules that would win.
+
+    ``actions/checkout`` installs ``url.git@git.msgmate.io:.insteadOf
+    https://git.msgmate.io/`` for submodule fetches. git applies the first
+    matching rule, so an unauthenticated SSH rewrite silently defeats the token
+    rewrite installed here and every private clone fails with ``403`` /
+    ``Permission denied (publickey)`` (ci#1207). Removing them makes the
+    authenticated rewrite the only candidate.
+    """
+    for host in hosts:
+        want = host.rstrip("/")
+        try:
+            listed = subprocess.run(
+                ["git", "config", "--global", "--get-regexp",
+                 r"^url\..*\.insteadof$"],
+                capture_output=True, text=True, timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        for line in (listed.stdout or "").splitlines():
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                continue
+            key, value = parts[0], parts[1].strip()
+            if value.rstrip("/") != want:
+                continue
+            # Only drop rewrites that redirect to something other than an
+            # https URL carrying a credential; ours is never global.
+            subprocess.run(["git", "config", "--global", "--unset-all", key],
+                           capture_output=True, timeout=20)
+            log(f"credentials: removed global rewrite {key} -> {value}")
 
 
 def _github_rewrite(token: str) -> Tuple[str, str]:
@@ -174,6 +214,7 @@ def configure(log=print) -> bool:
         hosts.append("https://git.msgmate.io")
 
     if rewrites:
+        _neutralize_rewrites(hosts, log)
         _inject_rewrites(rewrites)
         log(f"credentials: using token for {', '.join(hosts)}")
         return True
