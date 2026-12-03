@@ -128,6 +128,46 @@ def _inject_rewrites(rewrites: List[Tuple[str, str]]) -> None:
         os.environ[f"GIT_CONFIG_VALUE_{index}"] = value
 
 
+def _rewrite_targets_host(value: str, host: str) -> bool:
+    """True when an ``insteadOf`` *value* (a URL prefix) points at ``host``.
+
+    ``actions/checkout`` stores the host in several shapes depending on how it
+    authenticated:
+
+      https://git.msgmate.io
+      https://git.msgmate.io/
+      git@git.msgmate.io:                 (scp-style SSH)
+      ssh://git@git.msgmate.io/           (ssh URL)
+
+    Comparing the bare https prefix alone (the old behaviour) missed the SSH
+    forms, so checkout's ``url.git@git.msgmate.io:.insteadOf
+    https://git.msgmate.io/`` survived, won git's first-match rule and forced
+    every private clone onto SSH -- which the runner has no key for, giving
+    ``remote: User permission denied`` / ``403`` (ci#1207). Normalise each form
+    down to the host before comparing.
+    """
+    want = host.rstrip("/").lower()
+    if want.startswith("https://"):
+        want = want[len("https://"):]
+    want = want.rstrip("/").lower()
+
+    target = value.strip().lower().rstrip("/")
+    if target.startswith("https://"):
+        target = target[len("https://"):]
+    elif target.startswith("ssh://"):
+        target = target[len("ssh://"):]
+        # drop any ``user@`` in the authority
+        if "@" in target.split("/", 1)[0]:
+            target = target.split("@", 1)[1]
+    elif "://" not in target:
+        # scp-style ``git@host:`` or ``git@host:path``
+        head = target.split("/", 1)[0]
+        if "@" in head:
+            target = target.split("@", 1)[1]
+        target = target.split(":", 1)[0]
+    return target == want
+
+
 def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
     """Drop global ``url.<anything>.insteadOf <host>`` rules that would win.
 
@@ -153,7 +193,7 @@ def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
             if len(parts) != 2:
                 continue
             key, value = parts[0], parts[1].strip()
-            if value.rstrip("/") != want:
+            if not _rewrite_targets_host(value, want):
                 continue
             # Only remove rewrites that redirect to an UNAUTHENTICATED target.
             # An ``url.https://oauth2:<token>@host/`` rule is a correct
