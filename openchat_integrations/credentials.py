@@ -180,34 +180,44 @@ def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
     """
     for host in hosts:
         want = host.rstrip("/")
-        try:
-            listed = subprocess.run(
-                ["git", "config", "--global", "--get-regexp",
-                 r"^url\..*\.insteadof$"],
-                capture_output=True, text=True, timeout=20,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return
-        for line in (listed.stdout or "").splitlines():
-            parts = line.split(None, 1)
-            if len(parts) != 2:
+        want_header = want[len("https://"):] if want.startswith("https://") else want
+        # `actions/checkout` writes its SSH rewrite in TWO scopes: the global
+        # config *and*, via `git submodule foreach --local`, the local config of
+        # every submodule. Cleaning only `--global` leaves the per-submodule
+        # rules in place, and git's first-match rule still resolves
+        # `https://git.msgmate.io/...` to `git@git.msgmate.io:` -- so the clone
+        # goes over SSH, the runner has no key, and Forgejo answers
+        # `remote: User permission denied` / `403` (ci#1207). Sweep both scopes.
+        for scope in (["--global"], ["--local"]):
+            try:
+                listed = subprocess.run(
+                    ["git", "config", *scope, "--get-regexp",
+                     r"^url\..*\.insteadof$"],
+                    capture_output=True, text=True, timeout=20,
+                )
+            except (OSError, subprocess.SubprocessError):
                 continue
-            key, value = parts[0], parts[1].strip()
-            if not _rewrite_targets_host(value, want):
-                continue
-            # Only remove rewrites that redirect to an UNAUTHENTICATED target.
-            # An ``url.https://oauth2:<token>@host/`` rule is a correct
-            # credential rewrite (possibly left by an earlier step); removing it
-            # would delete the very thing we need and the clone then falls
-            # through to the unauthenticated rules (ci#1207 regression).
-            base = key[len("url."):-len(".insteadof")] if key.startswith("url.") else key
-            if base.lower().startswith("https://") and "@" in base.split("/", 3)[2]:
-                continue
-            # Only drop rewrites that redirect to something other than an
-            # https URL carrying a credential; ours is never global.
-            subprocess.run(["git", "config", "--global", "--unset-all", key],
-                           capture_output=True, timeout=20)
-            log(f"credentials: removed global rewrite {key} -> {value}")
+            for line in (listed.stdout or "").splitlines():
+                parts = line.split(None, 1)
+                if len(parts) != 2:
+                    continue
+                key, value = parts[0], parts[1].strip()
+                if not _rewrite_targets_host(value, want):
+                    continue
+                # Only remove rewrites that redirect to an UNAUTHENTICATED target.
+                # An ``url.https://oauth2:<token>@host/`` rule is a correct
+                # credential rewrite (possibly left by an earlier step);
+                # removing it would delete the very thing we need and the clone
+                # then falls through to the unauthenticated rules (ci#1207
+                # regression).
+                base = key[len("url."):-len(".insteadof")] if key.startswith("url.") else key
+                if base.lower().startswith("https://") and "@" in base.split("/", 3)[2]:
+                    continue
+                # Only drop rewrites that redirect to something other than an
+                # https URL carrying a credential; ours is never global.
+                subprocess.run(["git", "config", *scope, "--unset-all", key],
+                               capture_output=True, timeout=20)
+                log(f"credentials: removed {scope[0].lstrip('-')} rewrite {key} -> {value}")
 
         # actions/checkout also installs, in the GLOBAL config,
         #   http.https://<host>/.extraheader AUTHORIZATION: basic <checkout token>
@@ -226,6 +236,23 @@ def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
                 subprocess.run(["git", "config", "--global", "--unset-all", key],
                                capture_output=True, timeout=20)
                 log(f"credentials: removed global extraheader for {want}")
+
+        # The same `--local` rules also sit inside each submodule's own config
+        # (`git submodule foreach --recursive` is how checkout wrote them), and
+        # they are invisible to `git config --local` run from the superproject.
+        # Sweep every submodule too (ci#1207).
+        try:
+            # `git submodule foreach` runs its argument through a shell, so the
+            # whole command has to be one string.
+            swept = subprocess.run(
+                ["git", "submodule", "foreach", "--recursive",
+                 f"git config --local --unset-all 'url.https://{want_header}/.insteadOf'"],
+                capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError):
+            swept = None
+        if swept is not None and swept.returncode == 0:
+            log(f"credentials: swept per-submodule rewrites for {want}")
 
 
 def _github_rewrite(token: str) -> Tuple[str, str]:
