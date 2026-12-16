@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import warnings
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from .manifest import Frontend, FrontendMount, FrontendPage, Integration, Manifest
 
@@ -191,7 +192,7 @@ def link(manifest: Manifest, selected: List[str], log) -> int:
             pages_linked += 1
             linked_any = True
         if linked_any:
-            _anchor_node_modules(src, frontend_root)
+            _anchor_node_modules(src, frontend_root, log)
             extension = (front.extension or "").strip()
             if extension:
                 linked_extensions.append(
@@ -229,7 +230,9 @@ def write_extensions_entry(frontend_root: Path, imports: List[str]) -> None:
     entry.write_text(body, encoding="utf-8")
 
 
-def _anchor_node_modules(src: Path, frontend_root: Path) -> None:
+def _anchor_node_modules(
+    src: Path, frontend_root: Path, log: Optional[Callable[[str], None]] = None
+) -> None:
     """Point the linked page set's `frontend/node_modules` at the aggregator.
 
     Vite (rolldown) resolves bare imports from the symlink target's real
@@ -237,18 +240,37 @@ def _anchor_node_modules(src: Path, frontend_root: Path) -> None:
     localizing symlink keeps dev-mode and image builds working; the
     integration repos gitignore `frontend/node_modules`. Idempotent.
     """
+
+    def warn(message: str) -> None:
+        if log is None:
+            warnings.warn(message, stacklevel=2)
+        else:
+            log(message)
+
     node_modules = src / "node_modules"
     rel = os.path.relpath(frontend_root / "node_modules", start=src)
-    if node_modules.is_symlink() or node_modules.exists():
-        if node_modules.is_symlink() and node_modules.readlink() == Path(rel):
+    if node_modules.is_symlink():
+        try:
+            current = node_modules.readlink()
+        except OSError:
+            current = None
+        if current == Path(rel):
             return
-        if not node_modules.is_symlink():
-            # A real node_modules in the integration checkout wins.
+        # A stale or foreign symlink (for example one tracked inside an
+        # integration repository) cannot be replaced in place, because
+        # ``symlink_to`` raises ``FileExistsError``. Unlink it first.
+        try:
+            node_modules.unlink()
+        except OSError as exc:
+            warn(f"warning: could not replace node_modules anchor at {src}: {exc}")
             return
+    elif node_modules.exists():
+        # A real node_modules in the integration checkout wins.
+        return
     try:
         node_modules.symlink_to(rel)
-    except OSError:
-        log(f"warning: could not create node_modules anchor at {src}")
+    except OSError as exc:
+        warn(f"warning: could not create node_modules anchor at {src}: {exc}")
 
 
 def _default_mount(front: Frontend) -> FrontendMount:
