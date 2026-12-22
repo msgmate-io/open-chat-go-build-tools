@@ -187,6 +187,9 @@ def link(manifest: Manifest, selected: List[str], log) -> int:
             src_dir = src / mount.source if mount.source else src
             if not src_dir.exists():
                 continue
+            _warn_on_generic_overview_shadow(
+                integ_id, mount, src_dir, frontend_root, log
+            )
             dest = Path("pages") / mount.dest if mount.dest else Path("pages")
             _replace_symlink(src_dir, frontend_root / dest)
             pages_linked += 1
@@ -275,6 +278,56 @@ def _anchor_node_modules(
 
 def _default_mount(front: Frontend) -> FrontendMount:
     return FrontendMount(source="pages", dest=f"integrations/{front.name}")
+
+
+_ROOT_PAGE_NAMES = ("+Page.tsx", "+Page.jsx", "+Page.ts", "+Page.js")
+
+
+def _root_page_files(directory: Path) -> List[Path]:
+    """Return the Vike root `+Page.*` files directly inside a page mount."""
+    if not directory.is_dir():
+        return []
+    return [
+        entry
+        for entry in sorted(directory.iterdir())
+        if entry.is_file() and entry.name in _ROOT_PAGE_NAMES
+    ]
+
+
+def _warn_on_generic_overview_shadow(
+    integ_id: str,
+    mount: FrontendMount,
+    src_dir: Path,
+    frontend_root: Path,
+    log,
+) -> None:
+    """Warn when an integration's root page shadows the generic overview route.
+
+    The aggregator owns `/integrations/<name>/` through the generic
+    `pages/integrations/@integration_name/+Page.tsx` route (and the backend's
+    canonical redirect). An integration that mounts a root `+Page.*` at the
+    same prefix takes that route over with a bespoke page, so the shared
+    IntegrationOverviewView (README/API/models/pages/docs tabs) never renders.
+    Sub-pages under `pages/<subroute>/` are unaffected. Warn instead of failing
+    so older integrations with a root page keep building until they migrate.
+    """
+    dest = mount.dest.strip("/")
+    parts = Path(dest).parts
+    if len(parts) != 2 or parts[0] != "integrations":
+        return
+    if parts[1] not in (integ_id,):
+        return
+    root_pages = _root_page_files(src_dir)
+    if not root_pages:
+        return
+    names = ", ".join(p.name for p in root_pages)
+    route = "/" + dest
+    log(
+        f"warning: integration {integ_id} ships root page(s) {names} at {route}/, "
+        "which shadows the aggregator's generic integration overview "
+        "(IntegrationOverviewView); move the page(s) under a sub-route so "
+        f"{route}/ keeps the shared overview"
+    )
 
 
 def _mounts_from_integration_json(path: Path) -> List[FrontendMount]:
