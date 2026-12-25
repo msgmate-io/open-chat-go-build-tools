@@ -85,21 +85,25 @@ Select a profile with `INTEGRATION_PROFILE`, `--profile`, or the manifest's
   `backend/integrations/externalintegrations/imports_gen.go` and the build tags.
 - `dev` writes a local override to the gitignored `integrations.local.yaml`;
   `OPENCHAT_INTEGRATION_<ID>_PATH=/path/to/checkout` also works.
-- Private integrations (`private: true`) require authenticated git access. The
-  manager configures git from the credentials it can find, so a developer whose
-  system git client is already authenticated usually needs no extra setup:
-  - `GITHUB_TOKEN` / `GH_TOKEN` in the environment (highest priority),
-  - a GitHub token in the host's `gh` config
-    (`~/.config/gh/hosts.yml`),
-  - a GitHub token in `~/.git-credentials`,
+- Private integrations (`private: true`) require authenticated git access to
+  `git.msgmate.io`. The manager configures git from the credentials it can find,
+  so a developer whose system git client is already authenticated usually needs
+  no extra setup. Since ci#1892 every integration and client module declares a
+  `git.msgmate.io/<org>/<repo>` module path that matches its repository, so only
+  the Forgejo host needs credentials:
+  - `OPEN_CHAT_FORGEJO_POST_TOKEN` / `FORGEJO_TOKEN` in the environment,
+  - a `git.msgmate.io` entry in the host's `~/.git-credentials`,
   - a forwarded SSH agent (`SSH_AUTH_SOCK`).
   The dev compose mounts the host home read-only at `/host-home` and forwards
   the SSH agent into the `integration-sync` container for exactly this purpose
-  (`OPENCHAT_HOST_HOME`). Users whose `gh` token lives in the OS keyring should
-  put it in `.env`, e.g. `echo "GITHUB_TOKEN=$(gh auth token)" >> .env`.
-  When running on the host the manager never rewrites the developer's
-  `~/.gitconfig`; the discovery only injects the rewrite into the git
-  subprocesses it spawns.
+  (`OPENCHAT_HOST_HOME`). A token that lives in a keyring should be put in
+  `.env` as `FORGEJO_TOKEN`.
+  When a token is available the manager installs a git credential helper scoped
+  to `https://git.msgmate.io` for the git subprocesses it spawns and exports
+  `GOPRIVATE`/`GONOSUMDB` for the private host. It never rewrites the developer's
+  `~/.gitconfig`, and the git `url.*.insteadOf` rewrite and the GitHub token
+  discovery that existed only for the old `github.com/msgmate-io` module paths
+  are gone.
 
 ## License
 

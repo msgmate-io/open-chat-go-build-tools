@@ -9,23 +9,18 @@ token (or forwarded SSH agent) the developer already uses.
 Credentials are discovered in this order when the host home is mounted (the dev
 compose mounts it read-only at ``/host-home`` via ``OPENCHAT_HOST_HOME``):
 
-1. GitHub: ``GITHUB_TOKEN`` / ``GH_TOKEN`` environment variables, a token in the
-   host's ``gh`` config (``~/.config/gh/hosts.yml``), or a token in the host's
-   ``.git-credentials`` store.
-2. Forgejo (git.msgmate.io): ``OPEN_CHAT_FORGEJO_POST_TOKEN`` /
+1. Forgejo (git.msgmate.io): ``OPEN_CHAT_FORGEJO_POST_TOKEN`` /
    ``FORGEJO_TOKEN`` environment variables, or a ``git.msgmate.io`` entry in the
    host's ``.git-credentials`` store.
-3. A forwarded SSH agent (``SSH_AUTH_SOCK``) with the host's ``~/.ssh``.
+2. A forwarded SSH agent (``SSH_AUTH_SOCK``) with the host's ``~/.ssh``.
 
-Both hosts may be configured at once: since ci#1207 the development
-repositories live on ``git.msgmate.io`` while GitHub stays the mirror/backup
-path, so a token for one does not imply the other and the rewrites are
-independent.
-
-The rewrites are injected through git's ``GIT_CONFIG_{COUNT,KEY_n,VALUE_n}``
-environment variables, which every ``git`` subprocess inherits. Nothing is
-written to any ``.gitconfig``, so running the manager on the host never mutates
-the developer's git configuration.
+Every integration and client module now declares a ``git.msgmate.io/<org>/...``
+module path (ci#1892), so only the Forgejo host needs credentials: the GitHub
+token discovery and the git ``url.*.insteadOf`` rewrites that used to paper over
+the old ``github.com/msgmate-io/...`` module paths are gone. Nothing is written
+to any ``.gitconfig``; the Forgejo token is exported into the environment of the
+subprocesses this process spawns, and ``GOPRIVATE``/``GONOSUMDB`` are set so the
+Go toolchain talks to the private host directly.
 """
 
 from __future__ import annotations
@@ -34,8 +29,9 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 
 def _host_home() -> Optional[Path]:
@@ -43,14 +39,6 @@ def _host_home() -> Optional[Path]:
     override = os.environ.get("OPENCHAT_HOST_HOME")
     if override:
         return Path(override)
-    return None
-
-
-def _token_from_env() -> Optional[str]:
-    for name in ("GITHUB_TOKEN", "GH_TOKEN"):
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            return value
     return None
 
 
@@ -63,22 +51,7 @@ def _forgejo_token_from_env() -> Optional[str]:
     return None
 
 
-def _token_from_gh_config(home: Path) -> Optional[str]:
-    path = home / ".config" / "gh" / "hosts.yml"
-    if not path.exists():
-        return None
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    for line in lines:
-        match = re.match(r"\s*oauth_token:\s*(\S+)\s*$", line)
-        if match:
-            return match.group(1)
-    return None
-
-
-def _token_from_credentials(home: Path, host: str = "github.com") -> Optional[str]:
+def _token_from_credentials(home: Path, host: str = "git.msgmate.io") -> Optional[str]:
     path = home / ".git-credentials"
     if not path.exists():
         return None
@@ -110,216 +83,119 @@ def _ssh_agent_available() -> bool:
     return result.returncode == 0
 
 
-def _inject_rewrites(rewrites: List[Tuple[str, str]]) -> None:
-    """Publish ``(key, value)`` rewrite pairs to every git subprocess.
+FORGEJO_HOST = "git.msgmate.io"
+GO_PRIVATE_HOSTS = "git.msgmate.io,git.msgmate.io/open-chat/*,git.msgmate.io/msgmate-io/*"
 
-    git reads ``GIT_CONFIG_COUNT`` entries numbered ``0..COUNT-1``; both hosts
-    are configured independently so one token does not shadow the other.
 
-    ``GIT_CONFIG_*`` entries take precedence over the global config, and for
-    ``url.<base>.insteadOf`` git uses the FIRST matching rule, so a stray global
-    rewrite for the same URL would win over ours. ``neutralize`` therefore
-    removes conflicting global rewrites for each host we authenticate, because
-    appending is not enough (ci#1207).
+def _write_helper_script(directory: Path) -> Path:
+    """Write a git credential helper that answers only ``git.msgmate.io``.
+
+    ci#1892: the modules live on ``git.msgmate.io`` with matching module paths,
+    so a credential helper - not a ``url.*.insteadOf`` rewrite - is all git
+    needs. The token is read from a 0600 file, never placed in a URL or in any
+    git config.
     """
-    os.environ["GIT_CONFIG_COUNT"] = str(len(rewrites))
-    for index, (key, value) in enumerate(rewrites):
-        os.environ[f"GIT_CONFIG_KEY_{index}"] = key
-        os.environ[f"GIT_CONFIG_VALUE_{index}"] = value
-
-
-def _rewrite_targets_host(value: str, host: str) -> bool:
-    """True when an ``insteadOf`` *value* (a URL prefix) points at ``host``.
-
-    ``actions/checkout`` stores the host in several shapes depending on how it
-    authenticated:
-
-      https://git.msgmate.io
-      https://git.msgmate.io/
-      git@git.msgmate.io:                 (scp-style SSH)
-      ssh://git@git.msgmate.io/           (ssh URL)
-
-    Comparing the bare https prefix alone (the old behaviour) missed the SSH
-    forms, so checkout's ``url.git@git.msgmate.io:.insteadOf
-    https://git.msgmate.io/`` survived, won git's first-match rule and forced
-    every private clone onto SSH -- which the runner has no key for, giving
-    ``remote: User permission denied`` / ``403`` (ci#1207). Normalise each form
-    down to the host before comparing.
-    """
-    want = host.rstrip("/").lower()
-    if want.startswith("https://"):
-        want = want[len("https://"):]
-    want = want.rstrip("/").lower()
-
-    target = value.strip().lower().rstrip("/")
-    if target.startswith("https://"):
-        target = target[len("https://"):]
-    elif target.startswith("ssh://"):
-        target = target[len("ssh://"):]
-        # drop any ``user@`` in the authority
-        if "@" in target.split("/", 1)[0]:
-            target = target.split("@", 1)[1]
-    elif "://" not in target:
-        # scp-style ``git@host:`` or ``git@host:path``
-        head = target.split("/", 1)[0]
-        if "@" in head:
-            target = target.split("@", 1)[1]
-        target = target.split(":", 1)[0]
-    return target == want
-
-
-def _neutralize_rewrites(hosts: Iterable[str], log=print) -> None:
-    """Drop global ``url.<anything>.insteadOf <host>`` rules that would win.
-
-    ``actions/checkout`` installs ``url.git@git.msgmate.io:.insteadOf
-    https://git.msgmate.io/`` for submodule fetches. git applies the first
-    matching rule, so an unauthenticated SSH rewrite silently defeats the token
-    rewrite installed here and every private clone fails with ``403`` /
-    ``Permission denied (publickey)`` (ci#1207). Removing them makes the
-    authenticated rewrite the only candidate.
-    """
-    for host in hosts:
-        want = host.rstrip("/")
-        want_header = want[len("https://"):] if want.startswith("https://") else want
-        # `actions/checkout` writes its SSH rewrite in TWO scopes: the global
-        # config *and*, via `git submodule foreach --local`, the local config of
-        # every submodule. Cleaning only `--global` leaves the per-submodule
-        # rules in place, and git's first-match rule still resolves
-        # `https://git.msgmate.io/...` to `git@git.msgmate.io:` -- so the clone
-        # goes over SSH, the runner has no key, and Forgejo answers
-        # `remote: User permission denied` / `403` (ci#1207). Sweep both scopes.
-        for scope in (["--global"], ["--local"]):
-            try:
-                listed = subprocess.run(
-                    ["git", "config", *scope, "--get-regexp",
-                     r"^url\..*\.insteadof$"],
-                    capture_output=True, text=True, timeout=20,
-                )
-            except (OSError, subprocess.SubprocessError):
-                continue
-            for line in (listed.stdout or "").splitlines():
-                parts = line.split(None, 1)
-                if len(parts) != 2:
-                    continue
-                key, value = parts[0], parts[1].strip()
-                if not _rewrite_targets_host(value, want):
-                    continue
-                # Only remove rewrites that redirect to an UNAUTHENTICATED target.
-                # An ``url.https://oauth2:<token>@host/`` rule is a correct
-                # credential rewrite (possibly left by an earlier step);
-                # removing it would delete the very thing we need and the clone
-                # then falls through to the unauthenticated rules (ci#1207
-                # regression).
-                base = key[len("url."):-len(".insteadof")] if key.startswith("url.") else key
-                if base.lower().startswith("https://") and "@" in base.split("/", 3)[2]:
-                    continue
-                # Only drop rewrites that redirect to something other than an
-                # https URL carrying a credential; ours is never global.
-                subprocess.run(["git", "config", *scope, "--unset-all", key],
-                               capture_output=True, timeout=20)
-                log(f"credentials: removed {scope[0].lstrip('-')} rewrite {key} -> {value}")
-
-        # actions/checkout also installs, in the GLOBAL config,
-        #   http.https://<host>/.extraheader AUTHORIZATION: basic <checkout token>
-        # which replays that token as basic auth against Forgejo. Forgejo answers
-        # "User permission denied" (403) even when the URL rewrite is correct, so
-        # it must go before our rewrite can take effect (ci#1207).
-        for key in (f"http.{want}/.extraheader", f"http.{want}.extraheader"):
-            try:
-                got = subprocess.run(
-                    ["git", "config", "--global", "--get-all", key],
-                    capture_output=True, text=True, timeout=20,
-                )
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if got.returncode == 0:
-                subprocess.run(["git", "config", "--global", "--unset-all", key],
-                               capture_output=True, timeout=20)
-                log(f"credentials: removed global extraheader for {want}")
-
-        # The same `--local` rules also sit inside each submodule's own config
-        # (`git submodule foreach --recursive` is how checkout wrote them), and
-        # they are invisible to `git config --local` run from the superproject.
-        # Sweep every submodule too (ci#1207).
-        try:
-            # `git submodule foreach` runs its argument through a shell, so the
-            # whole command has to be one string.
-            swept = subprocess.run(
-                ["git", "submodule", "foreach", "--recursive",
-                 f"git config --local --unset-all 'url.https://{want_header}/.insteadOf'"],
-                capture_output=True, text=True, timeout=60,
-            )
-        except (OSError, subprocess.SubprocessError):
-            swept = None
-        if swept is not None and swept.returncode == 0:
-            log(f"credentials: swept per-submodule rewrites for {want}")
-
-
-def _github_rewrite(token: str) -> Tuple[str, str]:
-    return (
-        f"url.https://x-access-token:{token}@github.com/.insteadOf",
-        "https://github.com/",
+    script = directory / "git-credential-forgejo.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "[ \"${1:-}\" = get ] || exit 0\n"
+        "host=\"\"\n"
+        "while IFS= read -r line; do\n"
+        "  case \"$line\" in host=*) host=\"${line#host=}\" ;; esac\n"
+        "done\n"
+        "[ \"$host\" = \"" + FORGEJO_HOST + "\" ] || exit 0\n"
+        "token=\"$(cat \"$FORGEJO_TOKEN_FILE\" 2>/dev/null)\"\n"
+        "[ -n \"$token\" ] && printf 'username=oauth2\\npassword=%s\\n' \"$token\"\n"
+        "exit 0\n",
+        encoding="utf-8",
     )
+    script.chmod(0o700)
+    return script
 
 
-def _forgejo_rewrite(token: str) -> Tuple[str, str]:
-    # Forgejo accepts the token as the https basic-auth password (the same
-    # form the development workspaces use, cf. the forgejo-development-migration
-    # config delta); a bare ``Authorization: token`` header is API-only.
-    return (
-        f"url.https://oauth2:{token}@git.msgmate.io/.insteadOf",
-        "https://git.msgmate.io/",
+def _configure_forgejo_token(token: str, log) -> bool:
+    """Install the Forgejo credential helper and export the token for children."""
+    directory = Path(tempfile.mkdtemp(prefix="openchat-forgejo-cred-"))
+    token_file = directory / "token"
+    token_file.write_text(token, encoding="utf-8")
+    token_file.chmod(0o600)
+    helper = _write_helper_script(directory)
+
+    os.environ["FORGEJO_TOKEN"] = token
+    os.environ["FORGEJO_TOKEN_FILE"] = str(token_file)
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    # Scoped to the Forgejo host only, so a global ``credential.helper`` for
+    # another host is left untouched.
+    os.environ["GIT_CONFIG_COUNT"] = "1"
+    os.environ["GIT_CONFIG_KEY_0"] = f"credential.https://{FORGEJO_HOST}.helper"
+    os.environ["GIT_CONFIG_VALUE_0"] = f"!{helper}"
+    _export_go_private_host()
+    log(f"Forgejo credentials: credential helper configured for {FORGEJO_HOST}")
+    return True
+
+
+def _export_go_private_host() -> None:
+    """Mark git.msgmate.io private for the Go toolchain.
+
+    This is ordinary Go configuration for a private module host - it is not a
+    rewrite trick: ``GOPRIVATE`` keeps the toolchain from consulting the public
+    checksum database / proxy for modules that now declare ``git.msgmate.io``
+    module paths (ci#1892).
+    """
+    for name, extra in (
+        ("GOPRIVATE", GO_PRIVATE_HOSTS),
+        ("GONOSUMDB", GO_PRIVATE_HOSTS),
+        ("GONOSUMCHECK", GO_PRIVATE_HOSTS),
+    ):
+        current = (os.environ.get(name) or "").strip()
+        entries = [e for e in current.split(",") if e]
+        if FORGEJO_HOST not in entries:
+            entries.insert(0, FORGEJO_HOST)
+        if name != "GOPRIVATE" and extra not in entries:
+            entries.append(extra)
+        # keep it simple and ordered, de-duplicated
+        seen = []
+        for entry in entries:
+            if entry not in seen:
+                seen.append(entry)
+        os.environ[name] = ",".join(seen)
+
+
+def _configure_ssh(log) -> bool:
+    """Fall back to the forwarded SSH agent when no HTTPS token is available."""
+    os.environ["GIT_SSH_COMMAND"] = (
+        "ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null"
     )
-
-
-def _configure_ssh(log) -> None:
-    _inject_rewrites([("url.git@github.com:.insteadOf", "https://github.com/")])
-    os.environ.setdefault("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=accept-new")
-    log("credentials: using forwarded SSH agent for git@github.com")
+    _export_go_private_host()
+    log("git credentials: using the forwarded SSH agent for git.msgmate.io")
+    return True
 
 
 def configure(log=print) -> bool:
-    """Best-effort: make private git clones authenticate in this environment.
+    """Make ``git.msgmate.io`` clones work and return whether anything was set.
 
-    GitHub and Forgejo are configured independently: the monorepo's development
-    remotes live on git.msgmate.io while GitHub is the mirror/backup path, so
-    each token only rewrites its own host.
-
-    Returns ``True`` when at least one credential source was configured. On the
-    host the system git client already works, so this is a no-op outside the
-    container unless a token is explicitly exported.
+    ci#1892 removed the git ``url.*.insteadOf`` injection/neutralisation and the
+    GitHub-token discovery: every module now declares a ``git.msgmate.io/...``
+    module path that matches its repository, so only the Forgejo credentials
+    are needed.
     """
-    rewrites: List[Tuple[str, str]] = []
-    hosts: List[str] = []
+    log("Git credentials (ci#1892): Forgejo-only, no url.*.insteadOf rewrites")
 
-    github = _token_from_env()
-    forgejo = _forgejo_token_from_env()
-    home = _host_home()
-    if home is not None:
-        github = github or _token_from_gh_config(home) or _token_from_credentials(home)
-        forgejo = forgejo or _token_from_credentials(home, "git.msgmate.io")
+    token = _forgejo_token_from_env()
+    if not token:
+        home = _host_home()
+        if home is not None:
+            token = _token_from_credentials(home)
+    if token:
+        return _configure_forgejo_token(token, log)
 
-    if github:
-        rewrites.append(_github_rewrite(github))
-        hosts.append("https://github.com")
-    if forgejo:
-        rewrites.append(_forgejo_rewrite(forgejo))
-        hosts.append("https://git.msgmate.io")
+    if _ssh_agent_available():
+        return _configure_ssh(log)
 
-    if rewrites:
-        _neutralize_rewrites(hosts, log)
-        _inject_rewrites(rewrites)
-        log(f"credentials: using token for {', '.join(hosts)}")
-        return True
-
-    if home is not None and _ssh_agent_available():
-        _configure_ssh(log)
-        return True
-
-    if home is not None:
-        log(
-            "credentials: no GitHub/Forgejo token or SSH agent found; private "
-            "integrations will fail to clone (set GITHUB_TOKEN/GH_TOKEN, or "
-            "OPEN_CHAT_FORGEJO_POST_TOKEN/FORGEJO_TOKEN for git.msgmate.io)"
-        )
+    _export_go_private_host()
+    log(
+        "git credentials: no Forgejo token (OPEN_CHAT_FORGEJO_POST_TOKEN/"
+        "FORGEJO_TOKEN or ~/.git-credentials) and no SSH agent; "
+        "private git.msgmate.io clones may fail"
+    )
     return False
