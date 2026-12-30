@@ -53,6 +53,16 @@ openchat-integrations prepare --profile full        # sync + resolve + frontend 
 openchat-integrations cross-context --profile full  # (re)build AGENTS.md / CLAUDE.md / DEVELOPMENT.md
 openchat-integrations check   --profile full        # validate lock + checkouts + pages
 openchat-integrations dev --integration git --path ../my-git-integration-fork
+
+# Developer helper scripts bundled with the manager:
+openchat-integrations build-static-frontend
+openchat-integrations fix-dev-permissions
+openchat-integrations bump-backend-version
+openchat-integrations commit-and-push-subrepos
+openchat-integrations refresh-docs-snapshots
+openchat-integrations update-go-client
+openchat-integrations update-python-client
+openchat-integrations update-python-client-docs
 ```
 
 Every command triggers `setup` automatically when the profile's marker is

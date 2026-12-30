@@ -198,13 +198,15 @@ def _parse_frontmatter_list(config_path: Path) -> List[SourceEntry]:
 def _default_entries(repo_root: Path, closure: List[str], manifest: Manifest) -> List[SourceEntry]:
     """Mirror the ExtendDefaultConfig declarations of compiled integrations."""
     entries: List[SourceEntry] = []
-    base = repo_root / "DEVELOPMENT.md"
+    base = repo_root / "development" / "README.md"
+    if not base.is_file() and (repo_root / "DEVELOPMENT.md").is_file():
+        base = repo_root / "DEVELOPMENT.md"
     if base.is_file():
         entries.append(
             SourceEntry(
-                source="./DEVELOPMENT.md",
+                source="./" + base.relative_to(repo_root).as_posix(),
                 mode="append",
-                dest=["./AGENTS.md", "./CLAUDE.md"],
+                dest=list(DEFAULT_DESTINATIONS),
             )
         )
     for integ_id in closure:

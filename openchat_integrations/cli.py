@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -292,6 +293,57 @@ def cmd_dev(args) -> int:
     return cmd_prepare(args)
 
 
+def _devscripts_dir() -> Path:
+    return Path(__file__).resolve().parent / "devscripts"
+
+
+def _run_devscript(name: str, args: List[str], repo_root: Path) -> int:
+    script = _devscripts_dir() / name
+    if not script.exists():
+        log(f"error: bundled dev script {name!r} is missing from {script.parent}")
+        return 2
+    env = dict(os.environ)
+    env["OPENCHAT_REPO_ROOT"] = str(repo_root)
+    env.setdefault("OPENCHAT_INTEGRATIONS_CLI", "openchat-integrations")
+    if script.suffix == ".py":
+        cmd = [sys.executable, str(script), *args]
+    else:
+        cmd = ["bash", str(script), *args]
+    return subprocess.call(cmd, cwd=str(repo_root), env=env)
+
+
+def cmd_build_static_frontend(args) -> int:
+    return _run_devscript("build_static_frontend.sh", [], _repo_root(args))
+
+
+def cmd_fix_dev_permissions(args) -> int:
+    return _run_devscript("fix_dev_permissions.sh", [], _repo_root(args))
+
+
+def cmd_bump_backend_version(args) -> int:
+    return _run_devscript("bump_backend_version.sh", [], _repo_root(args))
+
+
+def cmd_commit_and_push_subrepos(args) -> int:
+    return _run_devscript("commit_and_push_subrepos.sh", [args.message] if args.message else [], _repo_root(args))
+
+
+def cmd_refresh_docs_snapshots(args) -> int:
+    return _run_devscript("refresh_docs_snapshots.py", [], _repo_root(args))
+
+
+def cmd_update_go_client(args) -> int:
+    return _run_devscript("update_oc_go_client_base.py", args.extra, _repo_root(args))
+
+
+def cmd_update_python_client(args) -> int:
+    return _run_devscript("update_oc_python_client_base.py", args.extra, _repo_root(args))
+
+
+def cmd_update_python_client_docs(args) -> int:
+    return _run_devscript("update_python_client_docs.py", [], _repo_root(args))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="openchat_integrations")
     parser.add_argument("--repo-root", help="repository root (defaults to nearest ancestor with integrations.yaml)")
@@ -348,6 +400,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--integration", required=True)
     p.add_argument("--path", required=True)
 
+    # Developer helper scripts moved from open-chat-go/development/scripts.
+    for name, help_text in (
+        ("build-static-frontend", "build the static frontend, generate routes and export integration pages"),
+        ("fix-dev-permissions", "repair root-owned generated dev artifacts in the checkout"),
+        ("bump-backend-version", "bump (or pin with OPEN_CHAT_VERSION) the backend version"),
+        ("refresh-docs-snapshots", "regenerate documentation snapshots from docs frontmatter"),
+        ("update-python-client-docs", "regenerate the Python client function reference in docs"),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--repo-root", help="open-chat-go repository root (defaults to nearest ancestor with integrations.yaml)")
+
+    p = sub.add_parser("commit-and-push-subrepos", help="commit and push changes across submodules/integrations and refresh pins")
+    p.add_argument("--repo-root", help="open-chat-go repository root")
+    p.add_argument("message", nargs="?", help="commit message (prompted when omitted)")
+
+    for name, help_text in (
+        ("update-go-client", "regenerate the Go client REST base from backend/server/swagger.json"),
+        ("update-python-client", "regenerate the Python client REST base from backend/server/swagger.json"),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--repo-root", help="open-chat-go repository root")
+        p.add_argument("extra", nargs=argparse.REMAINDER, help="arguments forwarded to the generator script")
+
     return parser
 
 
@@ -366,6 +441,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "list": cmd_list,
         "cross-context": cmd_cross_context,
         "dev": cmd_dev,
+        "build-static-frontend": cmd_build_static_frontend,
+        "fix-dev-permissions": cmd_fix_dev_permissions,
+        "bump-backend-version": cmd_bump_backend_version,
+        "commit-and-push-subrepos": cmd_commit_and_push_subrepos,
+        "refresh-docs-snapshots": cmd_refresh_docs_snapshots,
+        "update-go-client": cmd_update_go_client,
+        "update-python-client": cmd_update_python_client,
+        "update-python-client-docs": cmd_update_python_client_docs,
     }
     try:
         return handlers[args.command](args)

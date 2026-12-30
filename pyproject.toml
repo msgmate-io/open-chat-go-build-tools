@@ -19,4 +19,4 @@ openchat-integrations = "openchat_integrations.cli:main"
 Homepage = "https://github.com/msgmate-io/open-chat-go-build-tools"
 
 [tool.setuptools]
-packages = ["openchat_integrations"]
+packages = ["openchat_integrations", "openchat_integrations.devscripts"]

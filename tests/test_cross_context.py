@@ -17,7 +17,8 @@ from openchat_integrations.manifest import Manifest
 def _repo(tmp_path: pathlib.Path, integrations: list[str], profiles: dict[str, list[str]]) -> pathlib.Path:
     root = tmp_path / "repo"
     (root / "backend").mkdir(parents=True)
-    (root / "DEVELOPMENT.md").write_text("# Core guide\n\nBase context.\n", encoding="utf-8")
+    (root / "development").mkdir(parents=True)
+    (root / "development/README.md").write_text("# Core guide\n\nBase context.\n", encoding="utf-8")
     manifest_lines = [
         "version: 1",
         "default_profile: core-only",
@@ -84,7 +85,7 @@ class CrossContextTests(unittest.TestCase):
             self.assertIn("Base context.", agents)
             self.assertIn("Base context.", claude)
             self.assertNotIn("# alpha integration", agents)
-            self.assertEqual((root / "DEVELOPMENT.md").read_text(encoding="utf-8"), "# Core guide\n\nBase context.\n")
+            self.assertEqual((root / "DEVELOPMENT.md").read_text(encoding="utf-8"), "<!-- cross-context:begin source=development/README.md -->\n# Core guide\n\nBase context.\n<!-- cross-context:end source=development/README.md -->\n")
 
     def test_missing_integration_development_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
