@@ -10,7 +10,12 @@ which reads `integrations.yaml` from the Open-Chat repository root and:
 - links integration-owned Vike frontend packages and exports their prerendered
   pages into the integrations' embedded `frontend_assets`,
 - materializes profile-scoped private repositories and symlinks (`profile
-  setup`) so the public repository stays free of private source.
+  setup`) so the public repository stays free of private source,
+- initializes cross-context development documentation (`AGENTS.md`,
+  `CLAUDE.md`, `DEVELOPMENT.md`) from the base guide and the selected
+  integrations' `DEVELOPMENT.md` files during `prepare` (best-effort and
+  idempotent; disable with `--skip-cross-context` or
+  `OPENCHAT_SKIP_CROSS_CONTEXT=1`).
 
 ## Install
 
@@ -44,7 +49,8 @@ openchat-integrations sync    --profile full        # fetch checkouts + write lo
 openchat-integrations resolve --profile full        # go.work + imports_gen + tags
 openchat-integrations frontend --profile full       # link integration Vike packages/pages
 openchat-integrations export  --profile full --dist-dir frontend/dist/client
-openchat-integrations prepare --profile full        # sync + resolve + frontend
+openchat-integrations prepare --profile full        # sync + resolve + frontend + context
+openchat-integrations cross-context --profile full  # (re)build AGENTS.md / CLAUDE.md / DEVELOPMENT.md
 openchat-integrations check   --profile full        # validate lock + checkouts + pages
 openchat-integrations dev --integration git --path ../my-git-integration-fork
 ```

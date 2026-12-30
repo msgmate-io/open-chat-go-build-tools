@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from . import credentials, frontend, gowork, setup, sources
+from . import credentials, cross_context, frontend, gowork, setup, sources
 from .manifest import Manifest, ManifestError, MANIFEST_NAME, LOCAL_OVERLAY_NAME
 from .sources import Lockfile, SourceError, load_lockfiles
 from .setup import SetupError
@@ -176,7 +176,35 @@ def cmd_prepare(args) -> int:
     rc = cmd_resolve(args)
     if rc != 0:
         return rc
-    return cmd_frontend(args)
+    rc = cmd_frontend(args)
+    if rc != 0:
+        return rc
+    if not getattr(args, "skip_cross_context", False) and os.environ.get("OPENCHAT_SKIP_CROSS_CONTEXT") != "1":
+        try:
+            cmd_cross_context(args)
+        except cross_context.CrossContextError as exc:
+            log(f"cross-context: warning: {exc}")
+    return 0
+
+
+def cmd_cross_context(args) -> int:
+    manifest = _load(args)
+    profile = _profile(args, manifest)
+    plan = gowork.build_plan(manifest, profile)
+    config = getattr(args, "config", None)
+    explicit = Path(config).resolve() if config else None
+    try:
+        cross_context.init_cross_context(
+            manifest,
+            plan["closure"],
+            repo_root=manifest.repo_root,
+            explicit_config=explicit,
+            log=log,
+        )
+    except cross_context.CrossContextError as exc:
+        log(f"cross-context: error: {exc}")
+        return 2
+    return 0
 
 
 def cmd_frontend(args) -> int:
@@ -285,6 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--update", action="store_true", help="update existing checkouts to ref")
         if name == "prepare":
             p.add_argument("--force-setup", action="store_true", help="re-run the profile setup")
+            p.add_argument("--skip-cross-context", action="store_true", help="skip cross-context context initialization")
 
     p = sub.add_parser("setup", help="materialize the profile's repos and symlinks")
     add_common(p)
@@ -310,6 +339,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list", help="list integrations for a profile")
     add_common(p)
 
+    p = sub.add_parser("cross-context", help="initialize AGENTS.md / CLAUDE.md / DEVELOPMENT.md context files")
+    add_common(p)
+    p.add_argument("--config", help="optional open-chat config document with bootstrap.cross_context.sources")
+
     p = sub.add_parser("dev", help="point an integration at a local checkout and prepare")
     add_common(p)
     p.add_argument("--integration", required=True)
@@ -331,6 +364,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "export": cmd_export,
         "check": cmd_check,
         "list": cmd_list,
+        "cross-context": cmd_cross_context,
         "dev": cmd_dev,
     }
     try:
