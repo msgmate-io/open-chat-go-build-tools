@@ -20,3 +20,6 @@ Homepage = "https://github.com/msgmate-io/open-chat-go-build-tools"
 
 [tool.setuptools]
 packages = ["openchat_integrations", "openchat_integrations.devscripts"]
+
+[tool.setuptools.package-data]
+openchat_integrations = ["devscripts/*.sh"]
