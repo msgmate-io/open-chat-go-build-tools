@@ -87,6 +87,33 @@ class CrossContextTests(unittest.TestCase):
             self.assertNotIn("# alpha integration", agents)
             self.assertEqual((root / "DEVELOPMENT.md").read_text(encoding="utf-8"), "<!-- cross-context:begin source=development/README.md -->\n# Core guide\n\nBase context.\n<!-- cross-context:end source=development/README.md -->\n")
 
+    def test_switch_profile_prunes_stale_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _repo(
+                pathlib.Path(tmp),
+                ["alpha", "beta"],
+                {"with-alpha": ["alpha"], "with-both": ["alpha", "beta"]},
+            )
+            (root / "AGENTS.md").write_text("PERSONAL CONTEXT\n", encoding="utf-8")
+            manifest = Manifest.load(root)
+            cross_context.init_cross_context(manifest, ["alpha", "beta"], log=lambda _m: None)
+            for name in ("AGENTS.md", "CLAUDE.md", "DEVELOPMENT.md"):
+                content = (root / name).read_text(encoding="utf-8")
+                self.assertIn("# beta integration", content)
+            result = cross_context.init_cross_context(manifest, ["alpha"], log=lambda _m: None)
+            self.assertIn("AGENTS.md", result.changed)
+            self.assertIn("CLAUDE.md", result.changed)
+            for name in ("AGENTS.md", "CLAUDE.md", "DEVELOPMENT.md"):
+                content = (root / name).read_text(encoding="utf-8")
+                self.assertNotIn("# beta integration", content)
+                self.assertNotIn("beta_integration/DEVELOPMENT.md", content)
+                self.assertIn("Base context.", content)
+                self.assertIn("# alpha integration", content)
+                self.assertNotIn("\n\n\n", content)
+            self.assertTrue((root / "AGENTS.md").read_text(encoding="utf-8").startswith("PERSONAL CONTEXT\n"))
+            second = cross_context.init_cross_context(manifest, ["alpha"], log=lambda _m: None)
+            self.assertEqual(second.changed, [])
+
     def test_missing_integration_development_is_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _repo(pathlib.Path(tmp), ["alpha"], {"core-only": ["alpha"]})

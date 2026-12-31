@@ -84,12 +84,62 @@ def _strip_managed_blocks(content: str) -> str:
     return "".join(out)
 
 
+def _marker_source_key(source_rel: str) -> str:
+    return source_rel.replace("-->", "-- >")
+
+
 def _markers(source_rel: str) -> Tuple[str, str]:
-    key = source_rel.replace("-->", "-- >")
+    key = _marker_source_key(source_rel)
     return (
         f"{BEGIN_PREFIX}{key} -->",
         f"{END_PREFIX}{key} -->",
     )
+
+
+def _prune_stale_managed_blocks(current: str, active: set[str]) -> str:
+    """Remove managed blocks whose source is no longer configured.
+
+    Destination files survive profile switches; without pruning, context from
+    an integration that left the profile/closure stays forever. Active blocks
+    and user-written content keep their order.
+    """
+    normalized = current.replace("\r\n", "\n")
+    out: List[str] = []
+    pos = 0
+    removed = False
+    while True:
+        start = normalized.find(BEGIN_PREFIX, pos)
+        if start < 0:
+            out.append(normalized[pos:])
+            break
+        line_end = normalized.find("-->", start)
+        if line_end < 0:
+            out.append(normalized[pos:])
+            break
+        source_attr = normalized[start + len(BEGIN_PREFIX) : line_end].strip()
+        marker_end = line_end + len("-->")
+        end_marker = END_PREFIX + source_attr + " -->"
+        end_idx = normalized.find(end_marker, marker_end)
+        if end_idx < 0:
+            out.append(normalized[pos:])
+            break
+        after = end_idx + len(end_marker)
+        if after < len(normalized) and normalized[after] == "\n":
+            after += 1
+        if source_attr in active:
+            out.append(normalized[pos:after])
+        else:
+            out.append(normalized[pos:start])
+            if after < len(normalized) and normalized[after] == "\n":
+                after += 1
+            removed = True
+        pos = after
+    result = "".join(out)
+    if removed:
+        result = result.rstrip("\n")
+        if result:
+            result += "\n"
+    return result
 
 
 def _apply_block(current: str, source_rel: str, content: str, mode: str) -> str:
@@ -280,6 +330,7 @@ def init_cross_context(
             content = path.read_text(encoding="utf-8")
             loaded.append((rel, _strip_managed_blocks(content), entry.mode, entry.dest))
 
+    active_sources = {_marker_source_key(source_rel) for source_rel, _content, _mode, _dest in loaded}
     changed_seen: Dict[str, bool] = {}
     for source_rel, content, mode, dests in loaded:
         source_path = (root / source_rel).resolve()
@@ -288,7 +339,10 @@ def init_cross_context(
             if dest_path == source_path and mode != "overwrite":
                 continue
             current = dest_path.read_text(encoding="utf-8") if dest_path.exists() else ""
-            next_content = _apply_block(current, source_rel, content, mode)
+            next_content = _prune_stale_managed_blocks(
+                _apply_block(current, source_rel, content, mode),
+                active_sources,
+            )
             rel_dest = _normal_rel(root, dest_path)
             if next_content == current:
                 if rel_dest not in changed_seen:
